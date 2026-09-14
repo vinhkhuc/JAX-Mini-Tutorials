@@ -14,25 +14,20 @@ def ddpm_schedules(beta1, beta2, T):
     if not (0 < beta1 < beta2 < 1 and T >= 2):
         raise ValueError("Require 0 < beta1 < beta2 < 1 and T >= 2")
 
-    # Index zero is clean data: beta[0] = 0, alpha_bar[0] = 1
+    # Index zero is clean data: beta[0] = 0, alphabar[0] = 1
     beta = jnp.concatenate([jnp.zeros(1), jnp.linspace(beta1, beta2, T)])
     alpha = 1.0 - beta
-    ab = jnp.cumprod(alpha)
-    prev_ab = jnp.concatenate([jnp.ones(1), ab[:-1]])
-    denom = jnp.maximum(1.0 - ab, 1e-20)
+    alphabar = jnp.cumprod(alpha)
+    prev_alphabar = jnp.concatenate([jnp.ones(1), alphabar[:-1]])
+    # To avoid division by zero because 1 - alphabar[0] = 0
+    denom = jnp.maximum(1.0 - alphabar, 1e-20)
 
     return dict(
-        beta_t=beta,
-        alpha_t=alpha,
-        alphabar_t=ab,
-        sqrtab=jnp.sqrt(ab),
-        sqrtmab=jnp.sqrt(1.0 - ab),
-        sqrt_beta_t=jnp.sqrt(beta),
-        oneover_sqrta=jax.lax.rsqrt(alpha),
-        mab_over_sqrtmab=beta / jnp.sqrt(denom),
-        posterior_variance=beta * (1.0 - prev_ab) / denom,
-        posterior_coef1=beta * jnp.sqrt(prev_ab) / denom,
-        posterior_coef2=(1.0 - prev_ab) * jnp.sqrt(alpha) / denom,
+        sqrt_alpha_bar=jnp.sqrt(alphabar),
+        sqrt_one_minus_alpha_bar=jnp.sqrt(1.0 - alphabar),
+        posterior_variance=beta * (1.0 - prev_alphabar) / denom,
+        posterior_coef1=beta * jnp.sqrt(prev_alphabar) / denom,
+        posterior_coef2=(1.0 - prev_alphabar) * jnp.sqrt(alpha) / denom,
     )
 
 
@@ -51,7 +46,7 @@ class Block(nn.Module):
         if residual.shape[-1] != self.out_channels:
             residual = nn.Conv(self.out_channels, (1, 1))(residual)
 
-        return (h + residual) / math.sqrt(2)
+        return h + residual
 
 
 class EpsModel(nn.Module):
@@ -96,8 +91,8 @@ def loss_fn(params, state, x, schedules, T, rng):
     ts = jax.random.randint(rng_t, (x.shape[0],), 1, T + 1)
     eps = jax.random.normal(rng_eps, x.shape)
     xt = (
-        schedules["sqrtab"][ts, None, None, None] * x
-        + schedules["sqrtmab"][ts, None, None, None] * eps
+        schedules["sqrt_alpha_bar"][ts, None, None, None] * x
+        + schedules["sqrt_one_minus_alpha_bar"][ts, None, None, None] * eps
     )
     pred = state.apply_fn({"params": params}, xt, ts / T)
     return jnp.mean(jnp.square(eps - pred))
@@ -131,7 +126,7 @@ def sample(state, schedules, n_sample, size, T, rng):
 
         # Predict clean data and clip to its known range.
         # Use the matching posterior mean (not the epsilon mean after independently clipping)
-        x0 = (xt - schedules["sqrtmab"][t] * eps) / schedules["sqrtab"][t]
+        x0 = (xt - schedules["sqrt_one_minus_alpha_bar"][t] * eps) / schedules["sqrt_alpha_bar"][t]
         x0 = jnp.clip(x0, -1, 1)
         mean = (
             schedules["posterior_coef1"][t] * x0 + schedules["posterior_coef2"][t] * xt
@@ -151,7 +146,7 @@ def main():
     sample_every = 5
 
     schedules = ddpm_schedules(1e-4, 0.02, T)
-    trX, *_ = load_mnist()  # (N, 28, 28), float32 in [0, 1]
+    trX, *_ = load_mnist()  # (N, 28 * 28), float32 in [0, 1]
     trX = trX.reshape(-1, 28, 28, 1) * 2 - 1  # (N, 28, 28, 1), float32 in [-1, 1]
 
     rng = jax.random.PRNGKey(42)
@@ -177,15 +172,14 @@ def main():
             x = trX[indices[start : start + bz]]
             rng, step_rng = jax.random.split(rng)
             state, loss = train_step(state, x, schedules, T, step_rng)
-            loss = float(loss)
-            loss_sum = loss_sum + loss * len(x)
+            loss_sum += loss * len(x)
             seen += len(x)
 
             if step % 100 == 0:
-                print(f"Epoch {epoch:03d} | Step {step:03d} | Loss {loss:.4f}")
+                print(f"Epoch {epoch:03d} | Step {step:03d} | Loss {float(loss):.4f}")
 
         print(f"Epoch {epoch:03d} | Mean loss {float(loss_sum) / seen:.4f}")
-        if epoch % sample_every == 0 or epoch == epochs:
+        if epoch % sample_every == 0 or epoch == epochs - 1:
             x0 = sample(state, schedules, 16, (28, 28, 1), T, sample_rng)
             save_image_grid(x0, f"output/sample_{epoch:03d}.png", nrow=4)
 
